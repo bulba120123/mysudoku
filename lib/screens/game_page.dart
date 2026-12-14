@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 
 import '../data/game_preferences_store.dart';
@@ -9,6 +10,7 @@ import '../data/puzzle_repository.dart';
 import '../game/game_history.dart';
 import '../game/sudoku_logic.dart';
 import '../ui/puzzle_difficulty_label.dart';
+import '../ui/game_settings_sheet.dart';
 
 class GamePage extends StatefulWidget {
   const GamePage({
@@ -39,7 +41,54 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
   final redo = <GameSnapshot>[];
   Timer? timer;
   Timer? celebrationTimer;
+  Timer? rejectionTimer;
+  Timer? hapticTimer;
+  Set<int> rejectedCells = {};
+  bool gridKeypad = false;
   int? selected;
+  final group = <int>{};
+  Offset? lastPoint;
+
+  void dragTo(Offset point, double width) {
+    final previous = lastPoint ?? point;
+    lastPoint = point;
+    final steps = ((point - previous).distance * 27 / width).ceil().clamp(
+      1,
+      200,
+    );
+    for (var k = 0; k <= steps; k++) {
+      final pos = Offset.lerp(previous, point, k / steps)!;
+      if (!(Offset.zero & Size.square(width)).contains(pos)) continue;
+      final i = (pos.dy * 9 / width).floor() * 9 + (pos.dx * 9 / width).floor();
+      if (values[i] == 0 && group.add(i)) setState(() {});
+    }
+  }
+
+  void batchNote(int n) {
+    final valid = <int>{}, rejected = <int>{};
+    for (final i in group) {
+      if (values[i] != 0) continue;
+      final conflicts = SudokuLogic.peers(
+        i,
+      ).where((p) => values[p] == n).toSet();
+      if (conflicts.isEmpty || notes[i].contains(n)) {
+        valid.add(i);
+      } else {
+        rejected.addAll({i, ...conflicts});
+      }
+    }
+    if (rejected.isNotEmpty) _rejectNote(rejected);
+    if (valid.isEmpty) return;
+    final remove = valid.every((i) => notes[i].contains(n));
+    remember();
+    setState(() {
+      for (final i in valid) {
+        remove ? notes[i].remove(n) : notes[i].add(n);
+      }
+    });
+    saveGame();
+  }
+
   int seconds = 0, mistakes = 0;
   bool noteMode = false, paused = false, numberFirstMode = false;
   bool autoRemoveNotes = true;
@@ -95,6 +144,7 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
       hapticsEnabled = preferences.haptics;
       showTimer = preferences.showTimer;
       animationsEnabled = preferences.animations;
+      gridKeypad = preferences.gridKeypad;
     });
   }
 
@@ -107,6 +157,7 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
         haptics: hapticsEnabled,
         showTimer: showTimer,
         animations: animationsEnabled,
+        gridKeypad: gridKeypad,
       ),
     );
   }
@@ -117,6 +168,8 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     timer?.cancel();
     celebrationTimer?.cancel();
+    rejectionTimer?.cancel();
+    hapticTimer?.cancel();
     super.dispose();
   }
 
@@ -167,6 +220,7 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
   }
 
   void restore(GameSnapshot s) {
+    group.clear();
     values = [...s.values];
     notes = s.notes.map((x) => {...x}).toList();
     eliminated = s.eliminated.map((x) => {...x}).toList();
@@ -262,18 +316,22 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
       var next = current + direction;
       if (direction == -1 && current % 9 == 0) next = current;
       if (direction == 1 && current % 9 == 8) next = current;
-      setState(() => selected = next.clamp(0, 80));
+      setState(() {
+        group.clear();
+        selected = next.clamp(0, 80);
+      });
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
   }
 
   void pressNumber(int number) {
-    if (paused || numberComplete(number)) return;
+    if (paused) return;
     if (!numberFirstMode) {
       enter(number);
       return;
     }
+    if (!noteMode && numberComplete(number)) return;
     setState(() {
       pickedNumber = pickedNumber == number ? null : number;
     });
@@ -282,10 +340,25 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
 
   void enter(int n) {
     final cell = selected;
-    if (cell == null || givens[cell] != 0 || paused || numberComplete(n)) {
+    if (cell == null || givens[cell] != 0 || paused) {
       return;
     }
-    if (!noteMode && values[cell] == n) return;
+    if (!noteMode && values[cell] == n) {
+      erase();
+      return;
+    }
+    if (noteMode) {
+      if (values[cell] != 0) return;
+      final conflicts = SudokuLogic.peers(
+        cell,
+      ).where((p) => values[p] == n).toSet();
+      if (!notes[cell].contains(n) && conflicts.isNotEmpty) {
+        _rejectNote({cell, ...conflicts});
+        return;
+      }
+    } else if (numberComplete(n)) {
+      return;
+    }
     remember();
     setState(() {
       hint = null;
@@ -300,7 +373,6 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
           if (hapticsEnabled) HapticFeedback.heavyImpact();
         }
         if (n == int.parse(solution[cell])) {
-          if (hapticsEnabled) HapticFeedback.selectionClick();
           if (autoRemoveNotes) {
             for (final p in SudokuLogic.peers(cell)) {
               notes[p].remove(n);
@@ -314,11 +386,21 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
     });
     if (!noteMode && n == int.parse(solution[cell])) {
       final completedCells = _completedUnitCells(cell);
+      if (numberComplete(n)) {
+        completedCells.addAll([
+          for (var i = 0; i < 81; i++)
+            if (values[i] == n) i,
+        ]);
+      }
+      _successHaptics(completedCells.isNotEmpty);
       if (completedCells.isNotEmpty) _celebrate(completedCells);
     }
+    finishMove();
+  }
+
+  void finishMove() {
     saveGame();
     if (complete) {
-      if (hapticsEnabled) HapticFeedback.mediumImpact();
       widget.saveStore?.clear();
       showDialog<void>(
         context: context,
@@ -357,13 +439,55 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
   }
 
   void _celebrate(Set<int> cells) {
-    if (hapticsEnabled) HapticFeedback.mediumImpact();
     if (!animationsEnabled) return;
     celebrationTimer?.cancel();
     setState(() => celebrationCells = cells);
     celebrationTimer = Timer(const Duration(milliseconds: 650), () {
       if (mounted) setState(celebrationCells.clear);
     });
+  }
+
+  void _successHaptics(bool completedGroup) {
+    hapticTimer?.cancel();
+    if (!hapticsEnabled) return;
+    if (!completedGroup) {
+      HapticFeedback.mediumImpact();
+      return;
+    }
+    HapticFeedback.heavyImpact();
+    var remaining = 2;
+    hapticTimer = Timer.periodic(const Duration(milliseconds: 140), (timer) {
+      if (!mounted || !hapticsEnabled || paused) {
+        timer.cancel();
+        return;
+      }
+      HapticFeedback.heavyImpact();
+      if (--remaining == 0) timer.cancel();
+    });
+  }
+
+  void _rejectNote(Set<int> cells) {
+    if (hapticsEnabled) HapticFeedback.heavyImpact();
+    if (!animationsEnabled) return;
+    rejectionTimer?.cancel();
+    setState(() => rejectedCells = cells);
+    rejectionTimer = Timer(const Duration(milliseconds: 450), () {
+      if (mounted) setState(rejectedCells.clear);
+    });
+  }
+
+  void pressPad(int number, {required bool memo}) {
+    if (paused) return;
+    if (!memo && group.isNotEmpty) {
+      setState(group.clear);
+    }
+    if (group.isNotEmpty && memo) {
+      batchNote(number);
+      return;
+    }
+    if (numberFirstMode && noteMode != memo) pickedNumber = null;
+    setState(() => noteMode = memo);
+    pressNumber(number);
   }
 
   int? _nextIncompleteNumber(int current) {
@@ -376,6 +500,7 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
 
   void tapCell(int cell) {
     setState(() {
+      group.clear();
       selected = cell;
       hint = null;
     });
@@ -424,6 +549,7 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
   }
 
   void findHint() {
+    group.clear();
     for (var i = 0; i < 81; i++) {
       if (values[i] != 0 && values[i] != int.parse(solution[i])) {
         hint = HintStep('입력 확인', '빨간 숫자가 정답과 다릅니다. 먼저 수정해 주세요.', {i}, {});
@@ -433,7 +559,12 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
         return;
       }
     }
-    final found = SudokuLogic.find(values, eliminated: eliminated);
+    final found = SudokuLogic.findForNotes(
+      values,
+      notes: notes,
+      eliminated: eliminated,
+      solution: solution,
+    );
     if (found == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('지원되는 논리 기법으로 다음 단계를 찾지 못했습니다.')),
@@ -447,48 +578,53 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
     showHint();
   }
 
-  Future<void> showHint() => showModalBottomSheet<void>(
-    context: context,
-    showDragHandle: true,
-    builder: (sheetContext) => Padding(
-      padding: const EdgeInsets.fromLTRB(24, 0, 24, 28),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            hint!.technique,
-            style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 10),
-          Text(hint!.text, style: const TextStyle(fontSize: 16, height: 1.5)),
-          const SizedBox(height: 20),
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: () => Navigator.pop(sheetContext),
-                  child: const Text('직접 풀기'),
+  Future<void> showHint() {
+    final step = hint!;
+    return showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(24, 0, 24, 28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              step.technique,
+              style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 10),
+            Text(step.text, style: const TextStyle(fontSize: 16, height: 1.5)),
+            if (step.text.contains('→'))
+              const Text('R은 행, C는 열입니다. ≠는 후보 제외, =는 숫자 확정을 뜻합니다.'),
+            const SizedBox(height: 20),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: () => Navigator.pop(sheetContext),
+                    child: const Text('직접 풀기'),
+                  ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: FilledButton(
-                  onPressed: hint!.canApply
-                      ? () {
-                          Navigator.pop(sheetContext);
-                          applyHint();
-                        }
-                      : null,
-                  child: const Text('적용'),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: FilledButton(
+                    onPressed: step.canApply
+                        ? () {
+                            Navigator.pop(sheetContext);
+                            applyHint();
+                          }
+                        : null,
+                    child: const Text('적용'),
+                  ),
                 ),
-              ),
-            ],
-          ),
-        ],
+              ],
+            ),
+          ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 
   void applyHint() {
     final h = hint!;
@@ -509,105 +645,33 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
       }
       hint = null;
     });
-    saveGame();
+    finishMove();
   }
 
-  Future<void> showGameSettings() => showModalBottomSheet<void>(
+  Future<void> showGameSettings() => showGameSettingsSheet(
     context: context,
-    showDragHandle: true,
-    isScrollControlled: true,
-    builder: (sheetContext) => FractionallySizedBox(
-      heightFactor: .85,
-      child: StatefulBuilder(
-        builder: (context, setSheetState) => SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(24, 0, 24, 28),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                '게임 설정',
-                style: TextStyle(fontSize: 21, fontWeight: FontWeight.w800),
-              ),
-              const SizedBox(height: 12),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('숫자 우선 입력'),
-                subtitle: const Text('숫자를 먼저 고른 뒤 여러 칸에 연속으로 입력합니다.'),
-                value: numberFirstMode,
-                onChanged: (enabled) {
-                  setState(() {
-                    numberFirstMode = enabled;
-                    if (!enabled) pickedNumber = null;
-                  });
-                  setSheetState(() {});
-                  saveGame();
-                  saveGamePreferences();
-                },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('후보 자동 제거'),
-                subtitle: const Text('숫자를 확정하면 관련 칸의 같은 후보를 지웁니다.'),
-                value: autoRemoveNotes,
-                onChanged: (enabled) {
-                  setState(() => autoRemoveNotes = enabled);
-                  setSheetState(() {});
-                  saveGamePreferences();
-                },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('햅틱'),
-                value: hapticsEnabled,
-                onChanged: (enabled) {
-                  setState(() => hapticsEnabled = enabled);
-                  setSheetState(() {});
-                  saveGamePreferences();
-                },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('타이머 표시'),
-                value: showTimer,
-                onChanged: (enabled) {
-                  setState(() => showTimer = enabled);
-                  setSheetState(() {});
-                  saveGamePreferences();
-                },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('애니메이션'),
-                value: animationsEnabled,
-                onChanged: (enabled) {
-                  setState(() => animationsEnabled = enabled);
-                  setSheetState(() {});
-                  saveGamePreferences();
-                },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('다크 모드'),
-                value: Theme.of(context).brightness == Brightness.dark,
-                onChanged: widget.onToggleTheme == null
-                    ? null
-                    : (_) {
-                        widget.onToggleTheme!();
-                        setSheetState(() {});
-                      },
-              ),
-              const Divider(height: 28),
-              const Text(
-                '키보드: 숫자 1–9 · 방향키 이동 · N 메모 · H 힌트\n'
-                'Ctrl+Z 실행 취소 · Ctrl+Y 다시 실행 · Esc 숫자 해제',
-                style: TextStyle(height: 1.6),
-              ),
-            ],
-          ),
-        ),
-      ),
+    preferences: GamePreferences(
+      numberFirstMode: numberFirstMode,
+      autoRemoveNotes: autoRemoveNotes,
+      haptics: hapticsEnabled,
+      showTimer: showTimer,
+      animations: animationsEnabled,
+      gridKeypad: gridKeypad,
     ),
+    onToggleTheme: widget.onToggleTheme,
+    onChanged: (preferences) {
+      setState(() {
+        numberFirstMode = preferences.numberFirstMode;
+        if (!numberFirstMode) pickedNumber = null;
+        autoRemoveNotes = preferences.autoRemoveNotes;
+        hapticsEnabled = preferences.haptics;
+        showTimer = preferences.showTimer;
+        animationsEnabled = preferences.animations;
+        gridKeypad = preferences.gridKeypad;
+      });
+      saveGame();
+      saveGamePreferences();
+    },
   );
 
   @override
@@ -620,7 +684,7 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 620),
             child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(horizontal: 20),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
               child: Column(
                 children: [
                   header(),
@@ -666,7 +730,7 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    '나의 스도쿠',
+                    '스도쿠',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -681,7 +745,7 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: const Color(0xff6f777e),
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
                       fontSize: compact ? 11 : 14,
                     ),
                   ),
@@ -702,7 +766,9 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
                 Text(
                   '실수 $mistakes회',
                   style: TextStyle(
-                    color: const Color(0xffb4514a),
+                    color: Theme.of(context).brightness == Brightness.dark
+                        ? const Color(0xffff8f89)
+                        : const Color(0xffb4514a),
                     fontSize: compact ? 10 : 13,
                   ),
                 ),
@@ -739,7 +805,7 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
         children: [
           Container(
             decoration: BoxDecoration(
-              color: dark ? const Color(0xff1b2631) : Colors.white,
+              color: dark ? const Color(0xff141e2b) : Colors.white,
               border: Border.all(
                 color: dark ? const Color(0xff91a8ba) : const Color(0xff17324d),
                 width: 2.5,
@@ -752,19 +818,45 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
                 ),
               ],
             ),
-            child: GridView.builder(
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 9,
+            child: MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                gestureSettings: const DeviceGestureSettings(touchSlop: 6),
               ),
-              itemCount: 81,
-              itemBuilder: (_, i) => cell(i),
+              child: LayoutBuilder(
+                builder: (context, bounds) => GestureDetector(
+                  dragStartBehavior: DragStartBehavior.down,
+                  onPanStart: paused
+                      ? null
+                      : (d) {
+                          setState(() {
+                            group.clear();
+                            selected = pickedNumber = null;
+                            hint = null;
+                            lastPoint = null;
+                          });
+                          dragTo(d.localPosition, bounds.maxWidth);
+                        },
+                  onPanUpdate: paused
+                      ? null
+                      : (d) => dragTo(d.localPosition, bounds.maxWidth),
+                  child: GridView.builder(
+                    padding: EdgeInsets.zero,
+                    physics: const NeverScrollableScrollPhysics(),
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 9,
+                        ),
+                    itemCount: 81,
+                    itemBuilder: (_, i) => cell(i),
+                  ),
+                ),
+              ),
             ),
           ),
           if (paused)
             Positioned.fill(
               child: ColoredBox(
-                color: dark ? const Color(0xff111820) : const Color(0xfff7f5ef),
+                color: dark ? const Color(0xff080c12) : const Color(0xfff7f5ef),
                 child: Center(
                   child: FilledButton.icon(
                     onPressed: () => setState(() => paused = false),
@@ -790,10 +882,10 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
         (r == sr || c == sc || (r ~/ 3 == sr ~/ 3 && c ~/ 3 == sc ~/ 3));
     final selectedValue = selected == null ? 0 : values[selected!];
     Color bg = sameUnit
-        ? (dark ? const Color(0xff283b49) : const Color(0xffeaf0f4))
-        : (dark ? const Color(0xff1b2631) : Colors.white);
+        ? (dark ? const Color(0xff253b52) : const Color(0xffeaf0f4))
+        : (dark ? const Color(0xff141e2b) : Colors.white);
     if (selectedValue != 0 && values[i] == selectedValue) {
-      bg = dark ? const Color(0xff31546a) : const Color(0xffd6e5ee);
+      bg = dark ? const Color(0xff244e73) : const Color(0xffd6e5ee);
     }
     if (celebrationCells.contains(i)) {
       bg = dark ? const Color(0xff285c48) : const Color(0xffccebdc);
@@ -804,8 +896,11 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
     if (hint?.focus.contains(i) ?? false) {
       bg = dark ? const Color(0xff765f22) : const Color(0xffffd77a);
     }
-    if (selected == i) {
-      bg = dark ? const Color(0xff3f718c) : const Color(0xffaed0e3);
+    if (selected == i || group.contains(i)) {
+      bg = dark ? const Color(0xff225f8a) : const Color(0xffaed0e3);
+    }
+    if (rejectedCells.contains(i)) {
+      bg = dark ? const Color(0xff813b46) : const Color(0xffffb8b0);
     }
     final value = values[i],
         wrong = value != 0 && value != int.parse(solution[i]);
@@ -818,7 +913,7 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
       key: ValueKey('semantics-cell-$i'),
       label: '${r + 1}행 ${c + 1}열, $description',
       button: true,
-      selected: selected == i,
+      selected: selected == i || group.contains(i),
       child: InkWell(
         key: ValueKey('cell-$i'),
         onTap: () => tapCell(i),
@@ -831,11 +926,11 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
             color: bg,
             border: Border(
               right: BorderSide(
-                color: dark ? const Color(0xff718594) : const Color(0xff75818b),
+                color: dark ? const Color(0xff91a8bd) : const Color(0xff75818b),
                 width: c == 2 || c == 5 ? 2 : (c == 8 ? 0 : .45),
               ),
               bottom: BorderSide(
-                color: dark ? const Color(0xff718594) : const Color(0xff75818b),
+                color: dark ? const Color(0xff91a8bd) : const Color(0xff75818b),
                 width: r == 2 || r == 5 ? 2 : (r == 8 ? 0 : .45),
               ),
             ),
@@ -853,7 +948,9 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
                           ? FontWeight.w800
                           : FontWeight.w600,
                       color: wrong
-                          ? const Color(0xffc43d36)
+                          ? (dark
+                                ? const Color(0xffff8f89)
+                                : const Color(0xffc43d36))
                           : (selectedValue != 0 && value == selectedValue
                                 ? (dark
                                       ? const Color(0xff8ed6ff)
@@ -910,7 +1007,7 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
                                 ? const Color(0xffd8f2ff)
                                 : const Color(0xff073f62))
                           : (dark
-                                ? const Color(0xffa8c0cf)
+                                ? const Color(0xffd0deea)
                                 : const Color(0xff496477)),
                     ),
                   ),
@@ -928,28 +1025,24 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
       final children = <Widget>[
         tool(Icons.undo_rounded, '실행 취소', undo.isEmpty ? null : undoMove),
         tool(Icons.redo_rounded, '다시 실행', redo.isEmpty ? null : redoMove),
-        tool(Icons.edit_outlined, noteMode ? '메모 켬' : '메모', () {
-          setState(() => noteMode = !noteMode);
-          saveGame();
-        }, active: noteMode),
         tool(Icons.backspace_outlined, '지우기', erase),
         tool(Icons.auto_awesome_outlined, '후보 채우기', fillNotes),
-        tool(Icons.lightbulb_outline, '힌트', findHint),
+        tool(Icons.lightbulb_outline, '힌트', paused ? null : findHint),
       ];
-      if (constraints.maxWidth < 480 ||
-          MediaQuery.textScalerOf(context).scale(1) > 1.2) {
-        final largeText = MediaQuery.textScalerOf(context).scale(1) > 1.2;
-        return GridView.count(
-          crossAxisCount: 3,
-          childAspectRatio: largeText ? 1.25 : 1.55,
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          children: children,
-        );
-      }
-      return Row(
-        mainAxisAlignment: MainAxisAlignment.spaceAround,
-        children: children,
+      final scale = MediaQuery.textScalerOf(context).scale(1);
+      final itemWidth = (constraints.maxWidth / children.length).clamp(
+        54.0 * scale,
+        double.infinity,
+      );
+      return SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (final child in children)
+              SizedBox(width: itemWidth, child: child),
+          ],
+        ),
       );
     },
   );
@@ -973,7 +1066,7 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
               color: active
                   ? const Color(0xff2f8fbd)
                   : (Theme.of(context).brightness == Brightness.dark
-                        ? const Color(0xff263541)
+                        ? const Color(0xff263e55)
                         : const Color(0xffe8ecec)),
               borderRadius: BorderRadius.circular(12),
             ),
@@ -983,7 +1076,7 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
               color: active
                   ? Colors.white
                   : (Theme.of(context).brightness == Brightness.dark
-                        ? const Color(0xffc7d8e3)
+                        ? const Color(0xfff1f6fb)
                         : const Color(0xff334a5d)),
             ),
           ),
@@ -994,40 +1087,90 @@ class _GamePageState extends State<GamePage> with WidgetsBindingObserver {
     ),
   );
 
-  Widget numberPad() => Row(
-    children: List.generate(9, (i) {
-      final completed = numberComplete(i + 1);
-      final picked = numberFirstMode && pickedNumber == i + 1;
-      return Expanded(
-        child: Padding(
-          padding: EdgeInsets.only(right: i == 8 ? 0 : 5),
-          child: SizedBox(
-            height: 52,
-            child: FilledButton(
-              key: ValueKey('number-key-${i + 1}'),
-              style: FilledButton.styleFrom(
-                padding: EdgeInsets.zero,
-                backgroundColor: completed
-                    ? const Color(0xff69747b)
-                    : (picked
-                          ? const Color(0xff2f8fbd)
-                          : const Color(0xff17324d)),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10),
-                ),
-              ),
-              onPressed: completed ? null : () => pressNumber(i + 1),
-              child: Text(
-                '${i + 1}',
-                style: const TextStyle(
-                  fontSize: 21,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-          ),
-        ),
+  Widget numberPad() {
+    if (gridKeypad) {
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(child: keypad(memo: true, columns: 3)),
+          const SizedBox(width: 16),
+          Expanded(child: keypad(memo: false, columns: 3)),
+        ],
       );
-    }),
-  );
+    }
+    return Column(
+      children: [
+        keypad(memo: true, columns: 9),
+        const SizedBox(height: 12),
+        keypad(memo: false, columns: 9),
+      ],
+    );
+  }
+
+  Widget keypad({required bool memo, required int columns}) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final scale = MediaQuery.textScalerOf(context).scale(1);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          memo ? '메모' : '숫자',
+          style: const TextStyle(fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 6),
+        for (var row = 0; row < 9 ~/ columns; row++) ...[
+          if (row > 0) const SizedBox(height: 6),
+          Row(
+            children: [
+              for (var col = 0; col < columns; col++) ...[
+                if (col > 0) const SizedBox(width: 4),
+                Expanded(
+                  child: SizedBox(
+                    height: 48 * scale.clamp(1.0, 1.6),
+                    child: keypadButton(
+                      row * columns + col + 1,
+                      memo: memo,
+                      dark: dark,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget keypadButton(int n, {required bool memo, required bool dark}) {
+    final completed = numberComplete(n);
+    final picked = numberFirstMode && pickedNumber == n && noteMode == memo;
+    final canErase =
+        !numberFirstMode &&
+        selected != null &&
+        givens[selected!] == 0 &&
+        values[selected!] == n;
+    return FilledButton(
+      key: ValueKey('${memo ? 'note' : 'number'}-key-$n'),
+      style: FilledButton.styleFrom(
+        padding: EdgeInsets.zero,
+        foregroundColor: memo && !picked
+            ? (dark ? const Color(0xffd8efff) : const Color(0xff17324d))
+            : Colors.white,
+        backgroundColor: picked
+            ? const Color(0xff236b96)
+            : memo
+            ? (dark ? const Color(0xff263e55) : const Color(0xffe0eaf0))
+            : const Color(0xff17324d),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+      ),
+      onPressed: paused || (!memo && completed && !canErase)
+          ? null
+          : () => pressPad(n, memo: memo),
+      child: Text(
+        '$n',
+        style: TextStyle(fontSize: memo ? 17 : 21, fontWeight: FontWeight.w700),
+      ),
+    );
+  }
 }

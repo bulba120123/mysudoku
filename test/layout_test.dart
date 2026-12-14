@@ -53,7 +53,7 @@ void main() {
         await tester.pumpWidget(
           _app(home: const HomePage(enablePersistence: false), dark: dark),
         );
-        expect(find.text('나의 스도쿠'), findsOneWidget);
+        expect(find.text('스도쿠'), findsOneWidget);
 
         await tester.pumpWidget(
           _app(
@@ -66,6 +66,13 @@ void main() {
         await tester.tap(find.byIcon(Icons.tune_rounded));
         await tester.pumpAndSettle();
         expect(find.text('게임 설정'), findsOneWidget);
+        await tester.tap(find.text('3×3 나란히'));
+        await tester.pump();
+        Navigator.of(tester.element(find.text('게임 설정'))).pop();
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.byKey(const ValueKey('note-key-9')));
+        expect(find.byKey(const ValueKey('number-key-9')), findsOneWidget);
+        expect(tester.takeException(), isNull);
       });
     }
   }

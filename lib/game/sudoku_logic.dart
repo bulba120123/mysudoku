@@ -1,3 +1,5 @@
+part "chain_hints.dart";
+
 class HintStep {
   const HintStep(
     this.technique,
@@ -74,6 +76,94 @@ class SudokuLogic {
         },
   };
   static String name(int i) => '${i ~/ 9 + 1}행 ${i % 9 + 1}열';
+
+  /// Replay already-completed eliminations internally, without treating missing
+  /// handwritten notes as proof that a candidate is impossible.
+  static HintStep? findForNotes(
+    List<int> board, {
+    required List<Set<int>> notes,
+    String? solution,
+    List<Set<int>>? eliminated,
+  }) {
+    final working = List.generate(81, (i) => {...?eliminated?[i]});
+    final hasNotes = notes.any((note) => note.isNotEmpty);
+    while (true) {
+      final step = find(board, eliminated: working);
+      if (step == null) {
+        if (solution == null) return null;
+        return forcingHint(candidates(board, eliminated: working), solution);
+      }
+      if (!hasNotes || step.cell != null) return step;
+      final visible = <int, Set<int>>{};
+      var changed = false;
+      for (final entry in step.removals.entries) {
+        final remaining = entry.value.intersection(notes[entry.key]);
+        if (remaining.isNotEmpty) visible[entry.key] = remaining;
+        for (final number in entry.value) {
+          changed = working[entry.key].add(number) || changed;
+        }
+      }
+      if (visible.isNotEmpty) {
+        return HintStep(
+          step.technique,
+          step.text,
+          step.focus,
+          visible.keys.toSet(),
+          removals: visible,
+        );
+      }
+      if (!changed) return null;
+    }
+  }
+
+  // Follow forced placements in each branch without changing the player's board.
+  static HintStep? forcingHint(Map<int, Set<int>> options, String solution) {
+    final cells = options.keys.toList()
+      ..sort((a, b) => options[a]!.length.compareTo(options[b]!.length));
+    if (cells.isEmpty) return null;
+    for (final cell in cells) {
+      if (options[cell]!.length != 2) break;
+      final answer = int.parse(solution[cell]);
+      if (!options[cell]!.contains(answer)) continue;
+      final trial = options[cell]!.firstWhere((n) => n != answer);
+      final branch = {
+        for (final e in options.entries) e.key: {...e.value},
+      };
+      branch[cell] = {trial};
+      while (true) {
+        final forced = branch.keys
+            .where((i) => branch[i]!.length == 1)
+            .firstOrNull;
+        if (forced == null) break;
+        final digit = branch.remove(forced)!.single;
+        for (final peer in peers(forced)) {
+          final remaining = branch[peer];
+          if (remaining != null &&
+              remaining.remove(digit) &&
+              remaining.isEmpty) {
+            return HintStep(
+              '모순 추론 · 강제 연쇄',
+              '${name(cell)}의 두 후보 중 $trial을 넣으면 연쇄적으로 숫자가 확정되면서 ${name(peer)}에 가능한 숫자가 없어집니다. 따라서 ${name(cell)}에는 $answer가 들어갑니다.',
+              {cell},
+              {peer},
+              cell: cell,
+              number: answer,
+            );
+          }
+        }
+      }
+    }
+    final cell = cells.first;
+    final answer = int.parse(solution[cell]);
+    return HintStep(
+      '한 칸 정답 공개',
+      '논리 기법으로 다음 단계를 찾지 못했습니다. 적용하면 ${name(cell)}에 정답 한 개를 채웁니다.',
+      {cell},
+      {},
+      cell: cell,
+      number: answer,
+    );
+  }
 
   static HintStep? find(List<int> board, {List<Set<int>>? eliminated}) {
     final c = candidates(board, eliminated: eliminated);
@@ -226,7 +316,8 @@ class AdvancedHintEngine {
       _xyzWing(candidates) ??
       _fish(candidates, 3) ??
       _fish(candidates, 4) ??
-      _simpleColoring(candidates);
+      _simpleColoring(candidates) ??
+      _Chains(candidates).find();
 
   static HintStep? _claiming(Map<int, Set<int>> c) {
     for (var unitIndex = 0; unitIndex < 18; unitIndex++) {

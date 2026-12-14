@@ -35,7 +35,7 @@ class _SudokuAppState extends State<SudokuApp> {
   @override
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
-    title: '나의 스도쿠',
+    title: '스도쿠',
     theme: ThemeData(
       useMaterial3: true,
       colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xff17324d)),
@@ -48,7 +48,7 @@ class _SudokuAppState extends State<SudokuApp> {
         seedColor: const Color(0xff73b7dc),
         brightness: Brightness.dark,
       ),
-      scaffoldBackgroundColor: const Color(0xff111820),
+      scaffoldBackgroundColor: const Color(0xff080c12),
     ),
     themeMode: darkMode ? ThemeMode.dark : ThemeMode.light,
     home: HomePage(darkMode: darkMode, onToggleTheme: toggleTheme),

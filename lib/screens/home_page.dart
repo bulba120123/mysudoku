@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../data/game_save_store.dart';
+import '../data/game_preferences_store.dart';
+import '../ui/game_settings_sheet.dart';
 import '../data/played_puzzle_store.dart';
 import '../data/puzzle_repository.dart';
 import '../ui/puzzle_difficulty_label.dart';
@@ -39,6 +41,22 @@ class _HomePageState extends State<HomePage> {
   Future<void> loadSavedGame() async {
     final saved = await saveStore.load();
     if (mounted) setState(() => savedGame = saved);
+  }
+
+  Future<void> openSettings() async {
+    final store = GamePreferencesStore();
+    final preferences = widget.enablePersistence
+        ? await store.load()
+        : const GamePreferences();
+    if (!mounted) return;
+    await showGameSettingsSheet(
+      context: context,
+      preferences: preferences,
+      onToggleTheme: widget.onToggleTheme,
+      onChanged: (preferences) {
+        if (widget.enablePersistence) store.save(preferences);
+      },
+    );
   }
 
   Future<void> continueGame() async {
@@ -126,34 +144,46 @@ class _HomePageState extends State<HomePage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: IconButton(
-                    tooltip: widget.darkMode ? '라이트 모드' : '다크 모드',
-                    onPressed: widget.onToggleTheme,
-                    icon: Icon(
-                      widget.darkMode
-                          ? Icons.light_mode_rounded
-                          : Icons.dark_mode_rounded,
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    IconButton(
+                      tooltip: '게임 설정',
+                      onPressed: openSettings,
+                      icon: const Icon(Icons.tune_rounded),
                     ),
-                  ),
+                    IconButton(
+                      tooltip: widget.darkMode ? '라이트 모드' : '다크 모드',
+                      onPressed: widget.onToggleTheme,
+                      icon: Icon(
+                        widget.darkMode
+                            ? Icons.light_mode_rounded
+                            : Icons.dark_mode_rounded,
+                      ),
+                    ),
+                  ],
                 ),
-                const Icon(
+                Icon(
                   Icons.grid_3x3_rounded,
                   size: 62,
-                  color: Color(0xff17324d),
+                  color: Theme.of(context).brightness == Brightness.dark
+                      ? const Color(0xff8ed6ff)
+                      : const Color(0xff17324d),
                 ),
                 const SizedBox(height: 18),
                 const Text(
-                  '나의 스도쿠',
+                  '스도쿠',
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 34, fontWeight: FontWeight.w900),
                 ),
                 const SizedBox(height: 8),
-                const Text(
+                Text(
                   '난이도를 선택하세요',
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: Color(0xff6f777e), fontSize: 16),
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    fontSize: 16,
+                  ),
                 ),
                 const SizedBox(height: 28),
                 if (savedGame != null) ...[
@@ -163,6 +193,7 @@ class _HomePageState extends State<HomePage> {
                       key: const ValueKey('continue-game'),
                       onPressed: continueGame,
                       style: FilledButton.styleFrom(
+                        foregroundColor: Colors.white,
                         backgroundColor: const Color(0xff2f7d67),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(14),
@@ -206,6 +237,7 @@ class _HomePageState extends State<HomePage> {
         key: ValueKey('difficulty-${difficulty.name}'),
         onPressed: loadingDifficulty == null ? () => start(difficulty) : null,
         style: FilledButton.styleFrom(
+          foregroundColor: Colors.white,
           backgroundColor: const Color(0xff17324d),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(14),

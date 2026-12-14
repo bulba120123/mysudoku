@@ -7,6 +7,7 @@ class GamePreferences {
     this.haptics = true,
     this.showTimer = true,
     this.animations = true,
+    this.gridKeypad = false,
   });
 
   final bool numberFirstMode;
@@ -14,6 +15,7 @@ class GamePreferences {
   final bool haptics;
   final bool showTimer;
   final bool animations;
+  final bool gridKeypad;
 
   GamePreferences copyWith({
     bool? numberFirstMode,
@@ -21,12 +23,14 @@ class GamePreferences {
     bool? haptics,
     bool? showTimer,
     bool? animations,
+    bool? gridKeypad,
   }) => GamePreferences(
     numberFirstMode: numberFirstMode ?? this.numberFirstMode,
     autoRemoveNotes: autoRemoveNotes ?? this.autoRemoveNotes,
     haptics: haptics ?? this.haptics,
     showTimer: showTimer ?? this.showTimer,
     animations: animations ?? this.animations,
+    gridKeypad: gridKeypad ?? this.gridKeypad,
   );
 }
 
@@ -41,6 +45,7 @@ class GamePreferencesStore {
     haptics: await _prefs.getBool('haptics') ?? true,
     showTimer: await _prefs.getBool('show_timer') ?? true,
     animations: await _prefs.getBool('animations') ?? true,
+    gridKeypad: await _prefs.getBool('grid_keypad') ?? false,
   );
 
   Future<void> save(GamePreferences preferences) async {
@@ -50,6 +55,7 @@ class GamePreferencesStore {
       _prefs.setBool('haptics', preferences.haptics),
       _prefs.setBool('show_timer', preferences.showTimer),
       _prefs.setBool('animations', preferences.animations),
+      _prefs.setBool('grid_keypad', preferences.gridKeypad),
     ]);
   }
 }
